@@ -3,12 +3,26 @@ name: weread sync
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 0 * * *"
+    # 北京时间 08:00–22:40，每 20 分钟一次（对应 UTC 00:00–14:40）
+    - cron: "*/20 0-14 * * *"
+    # 北京时间 23:00 收尾一次（对应 UTC 15:00）
+    - cron: "0 15 * * *"
+
+# 同一时刻只允许一个同步任务在跑：上一次没结束的话，这一次排队等它，
+# 避免两次运行读到同一个 Sort 游标，导致重复插入或互相删页。
+concurrency:
+  group: weread-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   sync:
     name: Sync
     runs-on: ubuntu-latest
+    # 防止卡死的一次运行一直占着 concurrency 队列，把后面所有定时任务堵住
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
