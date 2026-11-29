@@ -1,0 +1,30 @@
+name: keepalive
+
+# GitHub 规则：公开仓库连续 60 天没有提交，会自动停用所有 schedule 定时工作流。
+# weread sync 本身从不产生提交，所以每两个月就会被静默停一次。
+# 这个工作流每月造一次空提交，把「最后活动时间」往前推，避免定时任务被关掉。
+# 它自己也是定时任务，但它制造的提交本身就是仓库活动，所以能自我维持。
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 每月 1 日 11:00（北京时间）
+    - cron: "0 3 1 * *"
+
+permissions:
+  contents: write
+
+jobs:
+  touch:
+    name: 空提交保活
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: 提交一次空改动
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keepalive $(date -u +%Y-%m-%d)"
+          git push
