@@ -3,19 +3,20 @@ name: weread sync
 on:
   workflow_dispatch:
   schedule:
-    # 北京时间 08:00–22:40，每 20 分钟一次（对应 UTC 00:00–14:40）
-    - cron: "*/20 0-14 * * *"
-    # 北京时间 23:00 收尾一次（对应 UTC 15:00）
-    - cron: "0 15 * * *"
+    # 北京时间 08:00–00:40，每 20 分钟一次（对应 UTC 00:00–16:40）
+    - cron: "*/20 0-16 * * *"
+    # 北京时间次日 01:00 收尾一次（对应 UTC 17:00）
+    - cron: "0 17 * * *"
 
 # 同一时刻只允许一个同步任务在跑：上一次没结束的话，这一次排队等它，
-# 避免两次运行读到同一个 Sort 游标，导致重复插入或互相删页。
+# 避免两次运行读到同一个 BookId/Sort 状态，导致重复插入或互相删页。
 concurrency:
   group: weread-sync
   cancel-in-progress: false
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   sync:
@@ -34,3 +35,40 @@ jobs:
           notion-page: ${{ secrets.NOTION_PAGE }}
           notion-database-id: ${{ secrets.NOTION_DATABASE_ID }}
           notion-data-source-id: ${{ secrets.NOTION_DATA_SOURCE_ID }}
+      # 失败时开一个 Issue 提醒（已有未关闭的就不再重复开，避免每 20 分钟刷屏）。
+      # 定时任务失败 GitHub 也会发邮件，但网页端容易漏看，Issue 更显眼。
+      - name: 失败提醒
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = '微信读书同步失败，需要处理';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            try {
+              const open = await github.paginate(github.rest.issues.listForRepo, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                per_page: 100,
+              });
+              const exists = open.find((i) => !i.pull_request && i.title === title);
+              if (exists) {
+                core.info(`已有未关闭的提醒 Issue #${exists.number}，跳过创建`);
+                return;
+              }
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body: [
+                  `第 ${context.runNumber} 次运行失败。`,
+                  '',
+                  `失败详情：${runUrl}`,
+                  '',
+                  '常见原因：微信读书 Skill 版本升级、API Key 失效、Notion 模板属性被改动。',
+                  '修复后手动运行一次确认，然后关掉这个 Issue。',
+                ].join('\n'),
+              });
+            } catch (error) {
+              core.warning(`创建提醒 Issue 失败：${error.message}`);
+            }
