@@ -2,6 +2,11 @@ name: weread sync
 
 on:
   workflow_dispatch:
+    inputs:
+      full:
+        description: "全量重建所有书籍（忽略增量判断，日常同步不用勾）"
+        type: boolean
+        default: false
   schedule:
     # 北京时间 08:00–00:40，每 20 分钟一次（对应 UTC 00:00–16:40）
     - cron: "*/20 0-16 * * *"
@@ -35,6 +40,7 @@ jobs:
           notion-page: ${{ secrets.NOTION_PAGE }}
           notion-database-id: ${{ secrets.NOTION_DATABASE_ID }}
           notion-data-source-id: ${{ secrets.NOTION_DATA_SOURCE_ID }}
+          full: ${{ inputs.full }}
       # 失败时开一个 Issue 提醒（已有未关闭的就不再重复开，避免每 20 分钟刷屏）。
       # 定时任务失败 GitHub 也会发邮件，但网页端容易漏看，Issue 更显眼。
       - name: 失败提醒
