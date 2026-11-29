@@ -853,6 +853,17 @@ def sync():
     print(f"Notion Data Source ID: {data_source_id}")
     load_data_source_schema()
     existing = get_existing_books()
+    # 全量重建：忽略增量判断，所有有笔记的书都删页重建。
+    # 用途：Notion 页面被改坏、模板属性调整后需要一次性重刷时。
+    force_full = (os.getenv("WEREAD_FORCE_FULL") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if force_full:
+        print("已开启全量重建：忽略增量判断，所有书都会重建")
+        existing = {}
     print(f"Notion 中已有 {len(existing)} 本书")
     books = get_notebooklist() or []
     print(f"微信读书返回 {len(books)} 本有笔记的书")
