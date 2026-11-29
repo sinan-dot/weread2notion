@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import time
+import traceback
 from notion_client import Client
 import requests
 from datetime import datetime
@@ -288,6 +289,23 @@ def get_chapter_info(bookId):
     return {item["chapterUid"]: item for item in chapters if "chapterUid" in item}
 
 
+READING_TIME_ALIASES = ("阅读时长", "阅读时间")
+FINISH_DATE_ALIASES = ("时间", "日期", "读完时间")
+
+
+def first_existing_property(names):
+    """按优先级挑一个模板里真实存在的属性名，兼容不同版本的模板命名。
+
+    社区里有多种模板：有的叫「阅读时长」(文本) + 「时间」(日期)，
+    有的叫「阅读时间」(数字) + 「日期」(日期)。以前只认前一种，
+    属性名对不上就会静默跳过，导致这两列永远是空的。
+    """
+    for name in names:
+        if get_property_type(name):
+            return name
+    return names[0]
+
+
 def insert_to_notion(bookName, bookId, cover, sort, author, isbn, rating, categories):
     """插入到notion"""
     if not cover or not cover.startswith("http"):
@@ -306,7 +324,9 @@ def insert_to_notion(bookName, bookId, cover, sort, author, isbn, rating, catego
         raw_properties["分类"] = categories
     read_info = (
         get_read_info(bookId=bookId)
-        if has_any_property(("状态", "阅读时长", "阅读进度", "时间"))
+        if has_any_property(
+            ("状态", "阅读时长", "阅读时间", "阅读进度", "时间", "日期")
+        )
         else None
     )
     if read_info != None:
@@ -321,13 +341,17 @@ def insert_to_notion(bookName, bookId, cover, sort, author, isbn, rating, catego
         if minutes > 0:
             format_time += f"{minutes}分"
         raw_properties["状态"] = "读完" if markedStatus == 4 else "在读"
-        raw_properties["阅读时长"] = format_time
+        reading_time_name = first_existing_property(READING_TIME_ALIASES)
+        if get_property_type(reading_time_name) == "number":
+            # 模板里是数字属性（如「阅读时间」），统一换算成分钟
+            raw_properties[reading_time_name] = round(readingTime / 60)
+        else:
+            raw_properties[reading_time_name] = format_time
         raw_properties["阅读进度"] = readingProgress
-        if "finishedDate" in read_info:
-            raw_properties["时间"] = datetime.utcfromtimestamp(
-                read_info.get("finishedDate")
-            ).strftime(
-                "%Y-%m-%d %H:%M:%S"
+        finish_time = read_info.get("finishedDate") or 0
+        if finish_time:
+            raw_properties[first_existing_property(FINISH_DATE_ALIASES)] = (
+                datetime.utcfromtimestamp(finish_time).strftime("%Y-%m-%d %H:%M:%S")
             )
 
     properties = build_notion_properties(raw_properties)
@@ -377,21 +401,37 @@ def get_notebooklist():
     return books
 
 
-def get_sort():
-    """获取 data source 中的最新时间"""
-    filter = build_is_not_empty_filter("Sort")
-    sorts = [
-        {
-            "property": "Sort",
-            "direction": "descending",
+def get_existing_books():
+    """读取 Notion 中已有书籍的 BookId -> Sort 映射。
+
+    以前用「全库最大 Sort」当游标，有两个坑：
+    1. 新加入书架、但笔记时间早于最大 Sort 的书，永远同步不进来；
+    2. 两本书 Sort 恰好相同，其中一本会被跳过。
+    改成按 BookId 逐本比对，顺带能自愈：页面被改坏后 Sort 对不上就会重建。
+    """
+    existing = {}
+    cursor = None
+    while True:
+        body = {
+            "filter": build_is_not_empty_filter("BookId"),
+            "page_size": 100,
         }
-    ]
-    response = query_data_source(filter=filter, sorts=sorts, page_size=1)
-    if len(response.get("results")) == 1:
-        return get_number_property_value(
-            response.get("results")[0].get("properties").get("Sort")
-        )
-    return 0
+        if cursor:
+            body["start_cursor"] = cursor
+        response = query_data_source(**body)
+        for result in response.get("results") or []:
+            properties = result.get("properties") or {}
+            book_id = get_text_property_value(properties.get("BookId"))
+            if book_id:
+                existing[book_id] = get_number_property_value(
+                    properties.get("Sort")
+                )
+        if not response.get("has_more"):
+            break
+        cursor = response.get("next_cursor")
+        if not cursor:
+            break
+    return existing
 
 
 def get_children(chapter, summary, bookmark_list):
@@ -760,6 +800,20 @@ def get_number_property_value(property_value):
     return 0
 
 
+def get_text_property_value(property_value):
+    if not property_value:
+        return ""
+    prop_type = property_value.get("type")
+    value = property_value.get(prop_type)
+    if prop_type in {"title", "rich_text", "text"} and value:
+        return "".join(item.get("plain_text", "") for item in value).strip()
+    if prop_type in {"select", "status"} and value:
+        return (value.get("name") or "").strip()
+    if prop_type == "url":
+        return (value or "").strip()
+    return ""
+
+
 def resolve_data_source_id(notion_id):
     if os.getenv("NOTION_DATA_SOURCE_ID"):
         return notion_id
@@ -798,31 +852,41 @@ def sync():
     print(f"Notion API Version: {NOTION_VERSION}")
     print(f"Notion Data Source ID: {data_source_id}")
     load_data_source_schema()
-    latest_sort = get_sort()
-    books = get_notebooklist()
-    if books != None:
-        for index, book in enumerate(books):
-            sort = book["sort"]
-            if sort <= latest_sort:
-                continue
-            book = book.get("book") or book
-            title = book.get("title") or ""
-            cover = (book.get("cover") or "").replace("/s_", "/t7_")
-            bookId = book.get("bookId")
-            author = book.get("author") or ""
-            if not bookId:
-                continue
-            categories = book.get("categories")
-            if categories != None:
-                categories = [x["title"] for x in categories]
-            print(f"正在同步 {title} ,一共{len(books)}本，当前是第{index+1}本。")
+    existing = get_existing_books()
+    print(f"Notion 中已有 {len(existing)} 本书")
+    books = get_notebooklist() or []
+    print(f"微信读书返回 {len(books)} 本有笔记的书")
+    updated = 0
+    unchanged = 0
+    failures = []
+    for index, book in enumerate(books):
+        raw_sort = book.get("sort") or 0
+        book_info = book.get("book") or book
+        title = book_info.get("title") or ""
+        bookId = book_info.get("bookId")
+        if not bookId:
+            continue
+        known_sort = existing.get(bookId)
+        if known_sort is not None and raw_sort <= known_sort:
+            unchanged += 1
+            continue
+
+        cover = (book_info.get("cover") or "").replace("/s_", "/t7_")
+        author = book_info.get("author") or ""
+        categories = book_info.get("categories")
+        if categories != None:
+            categories = [x["title"] for x in categories]
+        print(f"正在同步 {title} ,一共{len(books)}本，当前是第{index+1}本。")
+
+        created_page_id = None
+        try:
             check(bookId)
             if has_any_property(("ISBN", "评分")):
                 isbn, rating = get_bookinfo(bookId)
             else:
                 isbn, rating = "", None
-            id = insert_to_notion(
-                title, bookId, cover, sort, author, isbn, rating, categories
+            created_page_id = insert_to_notion(
+                title, bookId, cover, raw_sort, author, isbn, rating, categories
             )
             chapter = get_chapter_info(bookId)
             bookmark_list = get_bookmark_list(bookId)
@@ -833,9 +897,32 @@ def sync():
                 key=lambda x: get_note_sort_key(x, chapter),
             )
             children, grandchild = get_children(chapter, summary, bookmark_list)
-            results = add_children(id, children)
+            results = add_children(created_page_id, children)
             if len(grandchild) > 0 and results != None:
                 add_grandchild(grandchild, results)
+        except Exception as error:
+            failures.append(f"{title} ({bookId})")
+            print(f"::error::《{title}》同步失败，本轮跳过，继续处理后面的书")
+            print(f"失败原因: {error}")
+            traceback.print_exc()
+            # 关键一步：删掉这次建了一半的页面。
+            # 否则下一次运行会看到 BookId 已存在、Sort 已写入，判定为「已是最新」，
+            # 残缺页面就永久留在库里，再也不会被修好。
+            if created_page_id:
+                try:
+                    client.blocks.delete(block_id=created_page_id)
+                    print(f"已清理残留页面 {created_page_id}，下次运行会自动重试")
+                except Exception:
+                    print(f"::warning::残留页面清理失败: {created_page_id}")
+            continue
+        updated += 1
+
+    print(
+        f"同步完成：更新 {updated} 本，无变化 {unchanged} 本，失败 {len(failures)} 本"
+    )
+    if failures:
+        print(f"::warning::失败书目: {'；'.join(failures)}")
+        raise SystemExit(1)
 
 
 def main(argv=None):
