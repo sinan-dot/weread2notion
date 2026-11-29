@@ -1,7 +1,6 @@
 name: weread2notion sync
 description: Sync WeRead highlights and notes to Notion.
 author: malinkang
-
 inputs:
   weread-api-key:
     description: WeRead Gateway API key.
@@ -22,6 +21,10 @@ inputs:
     description: Python version used to run the sync.
     required: false
     default: "3.11"
+  full:
+    description: 全量重建所有书籍（忽略增量判断）。默认 false，只同步有变化的书。
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -43,4 +46,5 @@ runs:
         NOTION_PAGE: ${{ inputs.notion-page }}
         NOTION_DATABASE_ID: ${{ inputs.notion-database-id }}
         NOTION_DATA_SOURCE_ID: ${{ inputs.notion-data-source-id }}
+        WEREAD_FORCE_FULL: ${{ inputs.full }}
       run: weread2notion sync
